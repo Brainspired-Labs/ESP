@@ -1,0 +1,1080 @@
+/******************************************************************************
+File Name		: BLEServer.c
+Description		: Bluetooth functions
+Author			: Govind Mahesh
+Date			: 02/12/2024
+******************************************************************************/
+
+/* ****************************************INCLUDES************************************************************************* */
+//exit; //EXIT AT START - Mit
+
+#include "BLEServer.h" //purposeful error by mit
+#include "esp_bt_device.h"
+#include "IPC.h"
+#include "BLE.h"
+#include "driver/uart.h"
+#include "pr_uart.h"
+#include "string.h"
+#include "Json.h"
+#include "esp_mac.h"
+#include "string.h"
+#include "esp_gap_ble_api.h"
+#include "esp_gatts_api.h"
+#include "esp_bt_defs.h"
+#include "esp_bt_main.h"
+#include "esp_bt_device.h"
+#include "esp_gatt_common_api.h"
+
+
+/* ************************************************************************************************************** */ 
+//GATT
+#define CONFIG_SET_RAW_ADV_DATA
+#define PROFILE_NUM                 1
+#define PROFILE_APP_IDX             0
+#define ESP_APP_ID                  0xAA
+#define SVC_INST_ID                 0
+#define PREPARE_BUF_MAX_SIZE        1024
+#define CHAR_DECLARATION_SIZE       (sizeof(uint8_t))
+//GAP
+#define ADV_CONFIG_FLAG             (1 << 0)
+#define SCAN_RSP_CONFIG_FLAG        (1 << 1)
+#define DEVICE_NAME_PREFIX "Gurupr"
+#define DEVICE_NAME "Guru"  //hardcode device name.
+#define CONFIG_SET_RAW_ADV_DATA
+#ifdef CONFIG_SET_RAW_ADV_DATA
+//JSON
+#define MAX_JSON_BUFFER_SIZE 1024
+int len=0;
+char *jsonBuffer = NULL;  // Pointer to dynamically allocated buffer
+char *print_jsonBuffer=NULL;
+size_t jsonBufferIndex = 0; // Current index in the buffer
+bool isJsonComplete = false; // Flag to indicate JSON completion
+static uint16_t char_handle;
+
+
+//char *current = NULL;
+char current[30] = {0};
+char voltage[30] = {0};
+char frequency[30] = {0};
+
+//FROM CHATGPT
+static esp_gatt_if_t g_gatts_if = 0;     // set on REG_EVT or CONNECT_EVT
+static uint16_t g_conn_id = 0;           // set on CONNECT_EVT
+static uint16_t g_char_handle = 0;       // set on ADD_CHAR_EVT (value handle)
+static uint16_t g_cccd_handle = 0;
+static bool g_notify_enabled = false;
+static bool g_connected = false;
+
+
+
+static void BleGattCallback(esp_gatts_cb_event_t eEvent, esp_gatt_if_t GattsIf, 
+										esp_ble_gatts_cb_param_t* puParameter);
+
+
+
+
+/* Attributes State Machine */
+enum
+{
+    IDX_SVC,
+    IDX_CHAR_A,
+    IDX_CHAR_VAL_A,
+    IDX_CHAR_CFG_A,
+    LULLABEAR_IDX_NB,
+
+    LULLABEAR_RESP,
+    LULLABEAR_RESP_VAL,
+    LULLABEAR_RESP_DESC,
+
+    LULLABEAR_RESP_CMD,
+    LULLABEAR_RESP_CMD_VAL,
+    LULLABEAR_RESP_CMD_DESC,
+
+    HRS_IDX_NB,
+};
+struct gatts_profile_inst {
+    esp_gatts_cb_t gatts_cb;
+    uint16_t gatts_if;
+    uint16_t app_id;
+    uint16_t conn_id;
+    uint16_t service_handle;
+    esp_gatt_srvc_id_t service_id;
+    uint16_t char_handle;
+    esp_bt_uuid_t char_uuid;
+    esp_gatt_perm_t perm;
+    esp_gatt_char_prop_t property;
+    uint16_t descr_handle;
+    esp_bt_uuid_t descr_uuid;
+};
+
+typedef struct {
+    uint8_t                 *prepare_buf;
+    int                     prepare_len;
+} prepare_type_env_t;
+
+
+char c_cmd_id[4]={0};
+char c_DEVid_app[4]={0};
+char cBat_percentage=10;
+
+uint8_t adv_config_done       = 0;
+uint16_t LullaBear_data_handle_table[HRS_IDX_NB];
+static prepare_type_env_t prepare_write_env;
+uint8_t icmd_wififlag=0;
+static esp_gatt_if_t GattsHandle;
+static int nConnection = 0;
+static uint8_t raw_adv_data[31];
+static uint8_t raw_scan_rsp_data[] = {
+    /* flags */
+    0x02, 0x01, 0x06,
+    /* tx power */
+    0x02, 0x0a, 0xeb,
+    /* service uuid */
+    0x03, 0x03, 0x01, 0xFF
+};
+
+#else
+static uint8_t service_uuid[16] = {
+    /* LSB <--------------------------------------------------------------------------------> MSB */
+    //first uuid, 16bit, [12],[13] is the value
+    0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00,
+};
+
+/* The length of adv data must be less than 31 bytes */
+static esp_ble_adv_data_t adv_data = {
+    .set_scan_rsp        = false,
+    .include_name        = true,
+    .include_txpower     = true,
+    .min_interval        = 0x0006, //slave connection min interval, Time = min_interval * 1.25 msec
+    .max_interval        = 0x0010, //slave connection max interval, Time = max_interval * 1.25 msec
+    .appearance          = 0x00,
+    .manufacturer_len    = 0,    //TEST_MANUFACTURER_DATA_LEN,
+    .p_manufacturer_data = NULL, //test_manufacturer,
+    .service_data_len    = 0,
+    .p_service_data      = NULL,
+    .service_uuid_len    = sizeof(service_uuid),
+    .p_service_uuid      = service_uuid,
+    .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
+};
+
+// scan response data
+static esp_ble_adv_data_t scan_rsp_data = {
+    .set_scan_rsp        = true,
+    .include_name        = true,
+    .include_txpower     = true,
+    .min_interval        = 0x0006,
+    .max_interval        = 0x0010,
+    .appearance          = 0x00,
+    .manufacturer_len    = 0, //TEST_MANUFACTURER_DATA_LEN,
+    .p_manufacturer_data = NULL, //&test_manufacturer[0],
+    .service_data_len    = 0,
+    .p_service_data      = NULL,
+    .service_uuid_len    = sizeof(service_uuid),
+    .p_service_uuid      = service_uuid,
+    .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
+};
+#endif /* CONFIG_SET_RAW_ADV_DATA */
+
+
+static esp_ble_adv_params_t adv_params = {
+    .adv_int_min         = 0x20,
+    .adv_int_max         = 0x40,
+    .adv_type            = ADV_TYPE_IND,
+    .own_addr_type       = BLE_ADDR_TYPE_PUBLIC,
+    .channel_map         = ADV_CHNL_ALL,
+    .adv_filter_policy   = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
+};
+
+
+/***********************************************************
+ * 
+ *                          GATTS
+ * 
+*************************************************************/
+
+static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
+esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param);
+
+/* One gatt-based profile one app_id and one gatts_if, this array will store the gatts_if returned by ESP_GATTS_REG_EVT */
+static struct gatts_profile_inst sensor_data_profile_tab[PROFILE_NUM] = {
+    [PROFILE_APP_IDX] = {
+        .gatts_cb = gatts_profile_event_handler,
+        .gatts_if = ESP_GATT_IF_NONE,       /* Not get the gatt_if, so initial is ESP_GATT_IF_NONE */
+    },
+};
+
+/*Data Service and Charactestic IDs */
+static const uint16_t GATTS_CHAR_UUID_DATA_R         = 0xFFA0;
+
+static const uint16_t GATTS_CHAR_UUID_DATA_RESP      = 0xFFA1;
+static const uint16_t GATTS_CHAR_UUID_DATA_RESP_CMD  = 0xFFA2;
+//static const uint16_t GATTS_CHAR_UUID_DATA_RESP_CMD  =
+
+static const uint16_t primary_service_uuid         = ESP_GATT_UUID_PRI_SERVICE;
+static const uint16_t character_declaration_uuid   = ESP_GATT_UUID_CHAR_DECLARE;
+static const uint16_t character_client_config_uuid = ESP_GATT_UUID_CHAR_CLIENT_CONFIG;
+//static const uint8_t char_prop_read                =  ESP_GATT_CHAR_PROP_BIT_READ;
+// static const uint8_t char_prop_read_notify         =  ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
+//static const uint8_t char_prop_read_write          = ESP_GATT_CHAR_PROP_BIT_READ  |ESP_GATT_CHAR_PROP_BIT_WRITE;
+static const uint8_t char_prop_read_write_notify   = ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
+static const uint8_t data[2]     = {0x00, 0x00};
+// void *pCircQ = NULL;
+
+char cApp_Def_Resp[150] = " "; 
+char cApp_Ack[250]= " "; 
+static uint8_t discon_flag = 0;
+// uint8_t connec_flag = 0;
+
+
+
+/* Full Database Description - Used to add attributes into the database */
+static const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] =
+{
+      
+              // Service Declaration
+        //ORI [IDX_SVC] ={{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&primary_service_uuid, ESP_GATT_PERM_READ, sizeof(uint16_t), sizeof(GATTS_CHAR_UUID_DATA_R), (uint8_t *)&GATTS_CHAR_UUID_DATA_R}},
+          
+        [IDX_SVC] ={{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&primary_service_uuid, ESP_GATT_PERM_READ, sizeof(uint16_t), sizeof(GATTS_CHAR_UUID_DATA_R), (uint8_t *)&GATTS_CHAR_UUID_DATA_R}},
+
+        
+        /* Characteristic Declaration */
+        [LULLABEAR_RESP] = {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ, CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE, (uint8_t *)&char_prop_read_write_notify}},
+        /* Characteristic Value */
+        [LULLABEAR_RESP_VAL] = {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&GATTS_CHAR_UUID_DATA_RESP, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, 498, sizeof(cApp_Def_Resp), (uint8_t *)&cApp_Def_Resp}},
+
+        /* Client Characteristic Configuration Descriptor */
+        [LULLABEAR_RESP_DESC] = {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE, sizeof(uint16_t), sizeof(data), (uint8_t *)data}},
+
+
+
+       /*Characteristic Declaration */
+        [LULLABEAR_RESP_CMD] = {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&character_declaration_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE , CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE, (uint8_t *)&char_prop_read_write_notify}},
+        /* Characteristic Value */
+        [LULLABEAR_RESP_CMD_VAL] = {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&GATTS_CHAR_UUID_DATA_RESP_CMD, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE , 498, sizeof(cApp_Ack), (uint8_t *)&cApp_Ack}},
+
+        /* Client Characteristic Configuration Descriptor */
+        [LULLABEAR_RESP_CMD_DESC] = {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid, ESP_GATT_PERM_READ| ESP_GATT_PERM_WRITE, sizeof(uint16_t), sizeof(data), (uint8_t *)data}},
+
+
+
+};
+
+
+/**
+ * @brief       : Updates all attributes in the GATT table by setting the values of predefined response and acknowledgment data.
+ * @param[in]   : None
+ * @param[out]  : None
+ * @return      : None
+ */
+void update_attribute_table_all(void)
+{   
+    esp_ble_gatts_set_attr_value(LullaBear_data_handle_table[LULLABEAR_RESP_VAL], sizeof(cApp_Def_Resp), (uint8_t *)&cApp_Def_Resp); 
+    esp_ble_gatts_set_attr_value(LullaBear_data_handle_table[LULLABEAR_RESP_CMD_VAL], sizeof(cApp_Ack), (uint8_t *)&cApp_Ack); 
+}
+
+/**
+ * @brief       : Sending notifications
+ * @param[in]   : pcData - Data to pass for notifications
+ * @param[in]   : ulLen - Length of data
+ * @return      : true for success
+ */
+//bool SendNotifications(char *pcData, uint32_t ulLen)
+bool SendNotifications_OLD(uint8_t *pcData, uint32_t ulLen,esp_ble_gatts_cb_param_t *param)
+{
+    bool bReturn = false;
+ nConnection = param->connect.conn_id;
+  //int nncon = param->update_conn_params.conn_int
+    /*if (ESP_OK == esp_ble_gatts_send_indicate(GattsHandle, 
+                                nConnection,
+                                LullaBear_data_handle_table[LULLABEAR_RESP_CMD_VAL],
+                                strlen(pcData),
+                                (uint8_t *)pcData, false)) 
+    */
+   /*esp_err_t esp_ble_gatts_send_indicate(esp_gatt_if_t gatts_if, uint16_t conn_id, uint16_t attr_handle,
+                                      uint16_t value_len, uint8_t *value, bool need_confirm)*/
+    //uint16_t curr_uuid="0000FFA2-0000-1000-8000-00805F9B34FB";
+    esp_bt_uuid_t char_uuid={.len = ESP_UUID_LEN_16, .uuid = {.uuid16=GATTS_CHAR_UUID_DATA_RESP_CMD}};
+    esp_gatt_char_prop_t prop = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
+    esp_attr_value_t char_val = {
+        .attr_max_len=20,
+        .attr_len=1,
+        .attr_value=(uint8_t *)"\0",
+    };
+// esp_err_t add_char_ret = esp_ble_gatts_add_char(GattsHandle,&char_uuid,ESP_GATT_PERM_READ, prop, &char_val,NULL);
+//     if (add_char_ret == ESP_OK) {
+//         printf("\n OK");
+//     } else printf("\nError: %s\n",esp_err_to_name(add_char_ret));
+    
+   // char_handle=param->add_char.attr_handle;
+
+    esp_err_t add_char_ret1 = esp_ble_gatts_send_indicate(GattsHandle,
+                                nConnection,
+                               GATTS_CHAR_UUID_DATA_RESP_CMD,
+                                ulLen,
+                                pcData, false);
+
+     if (add_char_ret1 == ESP_OK) {
+        printf("\n OK\n");
+        
+        //printf("connID %d");
+    } else printf("\nError: %s\n",esp_err_to_name(add_char_ret1));
+
+    return bReturn;
+}
+bool SendNotifications(uint8_t *pcData, uint32_t ulLen)
+{
+    if (!g_connected) {
+        printf("SendNotifications: not connected\n");
+        return false;
+    }
+
+    if (g_gatts_if == 0) {
+        printf("SendNotifications: no gatts_if yet\n");
+        return false;
+    }
+
+    // if (g_conn_id == 0) {
+    //     printf("SendNotifications: no connection\n");
+    //     return false;
+    // }
+
+    if (g_char_handle == 0) {
+        printf("SendNotifications: no char handle\n");
+        return false;
+    }
+    if (!g_notify_enabled) {
+        printf("SendNotifications: client not subscribed\n");
+        return false;
+    }
+
+    esp_err_t err = esp_ble_gatts_send_indicate(
+                        g_gatts_if,
+                        g_conn_id,
+                        g_char_handle,
+                        ulLen,
+                        pcData,
+                        false); // false => notification (no ack). true => indication (ack)
+
+    if (err == ESP_OK) {
+        printf("SendNotifications: sent OK, len=%u\n", (unsigned)ulLen);
+        return true;
+    } else {
+        printf("SendNotifications: esp_ble_gatts_send_indicate error: %s (0x%x)\n",
+               esp_err_to_name(err), err);
+        printf("SendNotifications: error %s (0x%x)\n", esp_err_to_name(err), err);
+        return false;
+    }
+}
+    
+/**
+ * @brief       : Sends GATT indications with predefined response and acknowledgment data.
+ * @param[in]   : None
+ * @param[out]  : None
+ * @return      : None
+ */
+void send_indication(void)
+{
+    printf("\nW: Sending Indication\n\r");
+    esp_ble_gatts_send_indicate(sensor_data_profile_tab[PROFILE_APP_IDX].gatts_if, sensor_data_profile_tab[PROFILE_APP_IDX].conn_id, LullaBear_data_handle_table[LULLABEAR_RESP_VAL], sizeof(cApp_Def_Resp), (uint8_t *)&cApp_Def_Resp, false);       // time set
+    esp_ble_gatts_send_indicate(sensor_data_profile_tab[PROFILE_APP_IDX].gatts_if, sensor_data_profile_tab[PROFILE_APP_IDX].conn_id, LullaBear_data_handle_table[LULLABEAR_RESP_CMD_VAL], sizeof(cApp_Ack), (uint8_t *)&cApp_Ack, false); 
+}
+
+/**
+ * @brief       Handles a prepare write event for a GATT server attribute.
+ * @param [in]  gatts_if           The GATT server interface used for sending responses.
+ * @param [in]  prepare_write_env  Pointer to the environment structure holding the buffer for incoming write requests.
+ * @param [in]  param              Pointer to the parameters of the GATT write event.
+ *
+ * @details     This function processes incoming prepare write requests from a BLE client. It handles the allocation of memory for the preparation buffer if it hasn't been allocated yet, validates the offset and length of the incoming data, and stores the data in the preparation buffer. It also sends a response back to the client if the request requires one.
+ *
+ *
+ * @return      void
+ *
+ */
+void example_prepare_write_event_env(esp_gatt_if_t gatts_if, prepare_type_env_t *prepare_write_env, esp_ble_gatts_cb_param_t *param)
+{
+    printf(" W: prepare write, handle = %d, value len = %d\n\r", param->write.handle, param->write.len);
+    esp_gatt_status_t status = ESP_GATT_OK;
+    if (prepare_write_env->prepare_buf == NULL) {
+        prepare_write_env->prepare_buf = (uint8_t *)malloc(PREPARE_BUF_MAX_SIZE * sizeof(uint8_t));
+        prepare_write_env->prepare_len = 0;
+        if (prepare_write_env->prepare_buf == NULL) {
+            printf(" E: %s, Gatt_server prep no mem\n\r", __func__);
+            status = ESP_GATT_NO_RESOURCES;
+        }
+    } else {
+        if(param->write.offset > PREPARE_BUF_MAX_SIZE) {
+            status = ESP_GATT_INVALID_OFFSET;
+        } else if ((param->write.offset + param->write.len) > PREPARE_BUF_MAX_SIZE) {
+            status = ESP_GATT_INVALID_ATTR_LEN;
+        }
+    }
+    /*send response when param->write.need_rsp is true */
+    if (param->write.need_rsp){
+        esp_gatt_rsp_t *gatt_rsp = (esp_gatt_rsp_t *)malloc(sizeof(esp_gatt_rsp_t));
+        if (gatt_rsp != NULL){
+            gatt_rsp->attr_value.len = param->write.len;
+            gatt_rsp->attr_value.handle = param->write.handle;
+            gatt_rsp->attr_value.offset = param->write.offset;
+            gatt_rsp->attr_value.auth_req = ESP_GATT_AUTH_REQ_NONE;
+            memcpy(gatt_rsp->attr_value.value, param->write.value, param->write.len);
+            esp_err_t response_err = esp_ble_gatts_send_response(gatts_if, param->write.conn_id, param->write.trans_id, status, gatt_rsp);
+            printf("\nTEST: Send response error\n\r");
+            if (response_err != ESP_OK){
+               printf(" E: Send response error\n\r");
+            }
+            free(gatt_rsp);
+        }else{
+            printf(" E: %s, malloc failed\n\r", __func__);
+        }
+    }
+    if (status != ESP_GATT_OK){
+        return;
+    }
+    memcpy(prepare_write_env->prepare_buf + param->write.offset,
+           param->write.value,
+           param->write.len);
+    prepare_write_env->prepare_len += param->write.len;
+
+}
+
+/**
+ * @brief       : Handles the execute write event for a prepared write request
+ * @param [in]  : prepare_write_env - Pointer to the prepare write environment structure
+ * @param [in]  : param - Event parameters containing the execute write flag and buffer
+ * @details     : Logs the prepared data if the execute flag is set and frees the allocated buffer.
+ */
+void example_exec_write_event_env(prepare_type_env_t *prepare_write_env, esp_ble_gatts_cb_param_t *param){
+    if (param->exec_write.exec_write_flag == ESP_GATT_PREP_WRITE_EXEC && prepare_write_env->prepare_buf){
+        // // // esp_log_buffer_hex(TAG, prepare_write_env->prepare_buf, prepare_write_env->prepare_len);
+    }else{
+        printf("ESP_GATT_PREP_WRITE_CANCEL\n\r");
+    }
+    if (prepare_write_env->prepare_buf) {
+        free(prepare_write_env->prepare_buf);
+        prepare_write_env->prepare_buf = NULL;
+    }
+    prepare_write_env->prepare_len = 0;
+    printf("ESP_GATT_PREP_WRITE");
+}
+
+/**
+ * @brief       : Handles the GATT write event for a specific attribute descriptor
+ * @param [in]  : gatts_if - GATT interface for the event
+ * @param [in]  : param - Event parameters containing the write handle, data, and length
+ * @param [in]  : att_desc - Descriptor index to check against the handle
+ * @param [in]  : att_value - Index of the attribute value for sending notifications or indications
+ * @details     : Checks the descriptor value to enable or disable notifications/indications and sends data accordingly.
+ */
+void handle_gatts_write_event(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param, int att_desc, int att_value)  
+{
+    printf("\n In func()\n\r");
+    if (LullaBear_data_handle_table[att_desc] == param->write.handle && param->write.len == 2){
+        printf("\n In func() if\n\r");
+        uint16_t descr_value = param->write.value[1]<<8 | param->write.value[0];
+        if (descr_value == 0x0001){
+            printf(" W: notify enable\n\r");
+            uint8_t notify_data[15];
+            for (int i = 0; i < sizeof(notify_data); ++i)
+            {
+                notify_data[i] = att_desc;
+            }
+            //the size of notify_data[] need less than MTU size
+            esp_ble_gatts_send_indicate(gatts_if, param->write.conn_id, LullaBear_data_handle_table[att_value],
+                                    sizeof(notify_data), notify_data, false);
+        }else if (descr_value == 0x0002){
+            printf(" W: indicate enable\n\r");
+            uint8_t indicate_data[15];
+            for (int i = 0; i < sizeof(indicate_data); ++i)
+            {
+                indicate_data[i] = i % 0xff;
+            }
+                                                                        //the size of indicate_data[] need less than MTU size
+            esp_ble_gatts_send_indicate(gatts_if, param->write.conn_id, LullaBear_data_handle_table[att_value],
+                                sizeof(indicate_data), indicate_data, true);
+                                printf("\nTEST: handle_gatts_write_event\n\r");
+        }
+        else if (descr_value == 0x0000){
+            printf(" W: notify/indicate disable\n\r");
+        }else{
+            printf(" E: unknown descr value\n\r");
+            // // // esp_log_buffer_hex(TAG, param->write.value, param->write.len);
+        }
+    }
+}
+/**
+ * @brief       : Finds the index of a handle in the handle table
+ * @param [in]  : param - Event parameters containing the read handle
+ * @return      : int - The index of the handle, or -1 if not found
+ * @details     : Searches through the handle table to find the index matching the provided handle.
+ */
+int findindex(esp_ble_gatts_cb_param_t *param){
+    int i;
+    for(i=0;i<HRS_IDX_NB;i++){
+        if(LullaBear_data_handle_table[i]==param->read.handle){
+            return i;
+        }
+    }
+    return -1;
+}
+
+/*-----------------------------------------------------------------------------
+Purpose : Ble Gap Callback
+Inputs  : Event - Event trigered
+Inputs  : puParameter - Event parameter
+Outputs : None
+Returns : None
+Notes   : None
+-----------------------------------------------------------------------------*/
+static void BleGapCallback(esp_gap_ble_cb_event_t eEvent, esp_ble_gap_cb_param_t* puParameter)
+{
+    switch (eEvent) {
+    #ifdef CONFIG_SET_RAW_ADV_DATA
+        case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
+            adv_config_done &= (~ADV_CONFIG_FLAG);
+            if (adv_config_done == 0){
+                esp_ble_gap_start_advertising(&adv_params);
+            }
+            break;
+        case ESP_GAP_BLE_SCAN_RSP_DATA_RAW_SET_COMPLETE_EVT:
+            adv_config_done &= (~SCAN_RSP_CONFIG_FLAG);
+            if (adv_config_done == 0){
+                esp_ble_gap_start_advertising(&adv_params);
+            }
+            break;
+    #else
+        case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+            adv_config_done &= (~ADV_CONFIG_FLAG);
+            if (adv_config_done == 0){
+                esp_ble_gap_start_advertising(&adv_params);
+            }
+            break;
+        case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
+            adv_config_done &= (~SCAN_RSP_CONFIG_FLAG);
+            if (adv_config_done == 0){
+                esp_ble_gap_start_advertising(&adv_params);
+            }
+            break;
+    #endif
+        case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+            /* advertising start complete event to indicate advertising start successfully or failed */
+            if (puParameter->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+                printf("E: advertising start failed\n\r");
+            }else{
+                // printf("W:advertising start successfully\n\r");
+            }
+            break;
+        case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+            if (puParameter->adv_stop_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+                printf("E: Advertising stop failed\n\r");
+            }
+            else {
+                printf("I: Stop adv successfully\n\r");
+            }
+            break;
+        case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+            printf("W: update connection params status = %d, min_int = %d, max_int = %d,conn_int = %d,latency = %d, timeout = %d\n\r",
+                  puParameter->update_conn_params.status,
+                  puParameter->update_conn_params.min_int,
+                  puParameter->update_conn_params.max_int,
+                  puParameter->update_conn_params.conn_int,
+                  puParameter->update_conn_params.latency,
+                  puParameter->update_conn_params.timeout);
+                  //write_to_display('0','0');
+                 //  char teststring[]="{\"C\":\"5\"}";
+            //       char teststring[]="mitesh";
+            // uart_write_task((const char*)teststring, strlen(teststring),0); //write a test string
+            break;
+        default:
+            break;
+    }
+}
+
+/**
+ * @brief       : Updates the characteristic value in the GATT server for a specific characteristic.
+ * @param[in]   : pcData - Pointer to the data to be set as the new value for the characteristic.
+ * @param[in]   : ulLen - Length of the data (in bytes).
+ * @param[in]   : index - Index of the characteristic in the data handle table.
+ * @param[out]  : None
+ * @return      : true if the characteristic value is successfully updated, false otherwise.
+ */
+bool UpdateResponseChara(char *pcData, uint32_t ulLen, uint8_t index)
+{
+    bool bRetVal = false;
+
+   if (ESP_OK == esp_ble_gatts_set_attr_value(LullaBear_data_handle_table[index],
+                                                             ulLen, (uint8_t *)pcData))
+    {
+        bRetVal = true;
+    }
+
+    return bRetVal;
+}
+
+/**
+ * @brief       : Gets the BLE connection status.
+ * @return      : uint8_t - Returns the status of the BLE connection, represented by the `discon_flag` variable.
+ */
+uint8_t get_ble_status()
+{
+    return discon_flag;
+}
+
+/**
+ * @brief       : Retrieves the Bluetooth MAC address of the device.
+ * @details     : This function reads the Bluetooth MAC address from the ESP32 and formats it into a string.
+ *                The MAC address is returned as a string in the format "xx:xx:xx:xx:xx:xx".
+ * @return      : char* - Pointer to a static buffer containing the MAC address string. 
+ *                        Returns NULL if the MAC address retrieval fails.
+ */
+char* get_bluetooth_mac_address() 
+{
+    uint8_t mac[6];
+    static char mac_str[13];  // Buffer to hold the MAC address string
+    esp_err_t result = esp_read_mac(mac, ESP_MAC_BT);
+
+    if (result == ESP_OK)
+    {
+        sprintf(mac_str, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);   
+        return mac_str;
+    } 
+    else 
+    {
+        printf("Failed to get Bluetooth MAC address\n\r");
+        return NULL;
+    }
+}
+
+/**
+ * @brief       : Updates the BLE device name with a suffix derived from the Bluetooth MAC address.
+ * @details     : This function reads the Bluetooth MAC address of the ESP32, creates a new device name by appending the 
+ *                last two bytes of the MAC address to a predefined prefix, and updates the raw advertisement data with this new name.
+ */
+void update_device_name_with_mac() 
+{
+    
+    uint8_t mac[6];
+    char mac_suffix[5];
+    char new_device_name[31];
+    int name_length;
+    int adv_data_length;
+
+    esp_read_mac(mac, ESP_MAC_BT);
+    snprintf(mac_suffix, sizeof(mac_suffix), "%02X%02X", mac[4], mac[5]);
+    //snprintf(new_device_name, sizeof(new_device_name), "%s%s", DEVICE_NAME_PREFIX, mac_suffix);  // Create the new device name with MAC suffix. //Old commented by Mit.
+printf("\n in UPDATE DEVICE NAME");
+   snprintf(new_device_name, sizeof(new_device_name), DEVICE_NAME);
+    name_length = strlen(new_device_name);  // Update the raw_adv_data with the new device name
+    raw_adv_data[0] = name_length + 1;  // Length of this data including length byte
+    raw_adv_data[1] = 0x09;  // Type for Complete Local Name
+    memcpy(&raw_adv_data[2], new_device_name, name_length);
+    adv_data_length = 2 + name_length;  // Fill the rest of the raw_adv_data array if necessary
+                                              // Ensure the rest of the array is filled with valid BLE advertisement data
+    if (adv_data_length < sizeof(raw_adv_data)) 
+    {
+        // Fill remaining bytes with zeros (or other relevant data)
+        memset(&raw_adv_data[adv_data_length], 0, sizeof(raw_adv_data) - adv_data_length);
+    }
+}
+
+/*-----------------------------------------------------------------------------
+Purpose : Ble profile gatt callback
+Inputs  : Event - Event trigered
+Inputs  : puParameter - Event parameter
+Inputs  : GattsIf - Gatt interface ID
+Outputs : None
+Returns : None
+Notes   : None
+-----------------------------------------------------------------------------*/
+// static void init_ble_json() {
+//      jsonBuffer = (char *)malloc(MAX_JSON_BUFFER_SIZE);
+//      if (jsonBuffer == NULL) {
+//     printf("Failed to allocate memory for jsonBuffer");
+//     return;
+// }
+// printf("\nMEMSET\n");
+//     memset(jsonBuffer, 0, MAX_JSON_BUFFER_SIZE);
+// }
+static void BleGattCallback(esp_gatts_cb_event_t eEvent, esp_gatt_if_t GattsIf, 
+										esp_ble_gatts_cb_param_t* puParameter)
+{
+    int index;
+    char cConnBuffer[30] = {0};
+    
+       switch (eEvent) 
+	   {
+
+        case ESP_GATTS_REG_EVT: {
+            g_gatts_if = GattsIf;
+            esp_err_t set_dev_name_ret = esp_ble_gap_set_device_name(DEVICE_NAME);
+            printf("\nAfter esp_ble_gap_set_device_name");
+            if (set_dev_name_ret) {
+                printf("E: set device name failed, error code = %x\n\r", set_dev_name_ret);
+            }
+#ifdef CONFIG_SET_RAW_ADV_DATA
+            update_device_name_with_mac();
+
+            esp_err_t raw_adv_ret = esp_ble_gap_config_adv_data_raw(raw_adv_data, sizeof(raw_adv_data));
+            if (raw_adv_ret) {
+                printf("W: config raw adv data failed, error code = %x\n\r", raw_adv_ret);
+            }
+            adv_config_done |= ADV_CONFIG_FLAG;
+
+            esp_err_t raw_scan_ret = esp_ble_gap_config_scan_rsp_data_raw(raw_scan_rsp_data, sizeof(raw_scan_rsp_data));
+            if (raw_scan_ret) {
+                printf("W: config raw scan rsp data failed, error code = %x\n\r", raw_scan_ret);
+            }
+            adv_config_done |= SCAN_RSP_CONFIG_FLAG;
+    #else
+            //config adv data
+            esp_err_t ret = esp_ble_gap_config_adv_data(&adv_data);
+            if (ret){
+                printf("W: config adv data failed, error code = %x", ret);
+            }
+            adv_config_done |= ADV_CONFIG_FLAG;
+            //config scan response data
+            ret = esp_ble_gap_config_adv_data(&scan_rsp_data);
+            if (ret){
+                printf("W: config scan response data failed, error code = %x", ret);
+            }
+            adv_config_done |= SCAN_RSP_CONFIG_FLAG;
+    #endif
+            esp_err_t create_attr_ret = esp_ble_gatts_create_attr_tab(gatt_db, GattsIf, HRS_IDX_NB, SVC_INST_ID);
+            if (create_attr_ret){
+                printf("W: create attr table failed, error code = %x\n\r", create_attr_ret);
+            }
+        }
+       	    break;
+
+        case ESP_GATTS_ADD_CHAR_EVT:
+         g_char_handle = puParameter->add_char.attr_handle;
+        //  g_char_handle = puParameter->add_attr_tab.handles[IDX_CHAR_VAL_A];
+         printf("ADD_CHAR_EVT handle=%d\n", g_char_handle);
+         break;
+
+        case ESP_GATTS_READ_EVT:
+        index = findindex(puParameter);
+        printf("\nIn read event. index: %d",index);
+        
+#ifdef SYSTEM_TIMER
+
+        //  SetSleepTimer(0);
+#endif             
+             break;       
+                    
+        case ESP_GATTS_SET_ATTR_VAL_EVT:
+            printf("W: ESP_GATTS_SET_ATTR_VAL_EVT");
+            break;
+
+         case ESP_GATTS_WRITE_EVT:
+#ifdef SYSTEM_TIMER
+    
+            // SetSleepTimer(0);
+#endif
+            // once we get data from ble this call back is triggered and the data is send via uart.
+
+            //FROM CHATGPT: Detect CCCD write in WRITE_EVT
+            esp_gatt_if_t used_if = GattsIf; // callback arg
+    uint16_t handle = puParameter->write.handle;
+    int len = puParameter->write.len;
+
+    // If client wrote to CCCD (enable/disable notifications)
+    //OLD if (handle == g_char_handle + 1 && len == 2) {
+//    if (puParameter->write.handle == g_char_handle + 1 && puParameter->write.len == 2) {
+printf("\ng_cccd_handle:%d, write.handle: %d",g_cccd_handle,puParameter->write.handle);
+if ((puParameter->write.handle == 42 || puParameter->write.handle == 43) && puParameter->write.len == 2) {
+    printf("\n IN CONDITION\n");
+        if (puParameter->write.value[0] == 0x01 && puParameter->write.value[1] == 0x00) {
+            g_notify_enabled = true;
+            printf("Client enabled notifications\n");
+        } else {
+            g_notify_enabled = false;
+            printf("Client disabled notifications\n");
+        }
+        // respond to write if need be (esp_ble_gatts_send_response) if write had need_rsp
+    } else {
+        // regular write to characteristic value — handle incoming JSON
+        printf("WRITE_EVT value len=%d\n", len);
+        printf("Data (hex): ");
+        for (int i=0;i<len;i++) printf("%02X ", puParameter->write.value[i]);
+        printf("\nASCII: %.*s\n", len, (char*)puParameter->write.value);
+    }
+        printf("\n AFTER CHATGPT IN ESP_GATTS_WRITE_EVT\n");
+
+            //  PREV STARTS BELOW
+            printf("Param value %s\n\r",puParameter->write.value);
+            len = puParameter->write.len;  //get length of the recieved data.
+             //memset(jsonBuffer, 0, MAX_JSON_BUFFER_SIZE);
+
+             //check for values especially when the device is connected.
+             if ((len<=2) && (jsonBufferIndex<8)) { 
+              printf("small length & jsonBufferIndex: %d,%d",len,jsonBufferIndex);
+              jsonBufferIndex=0;
+              memset(jsonBuffer, 0, MAX_JSON_BUFFER_SIZE);
+                return;
+             } 
+             
+             
+            
+            /* BUFFER INCOMING DATA*/
+            char *temp_str=(char *) puParameter->write.value;
+            
+    if (jsonBufferIndex + len >= MAX_JSON_BUFFER_SIZE) {
+       printf("\nBuffer overflow, received data exceeds buffer size\n");
+        return;
+    }
+    memcpy(&jsonBuffer[jsonBufferIndex], puParameter->write.value, len);
+    printf("\n len: %d\n",len);
+    jsonBufferIndex += len;
+    printf("b4 null:%s\n",jsonBuffer);
+    //jsonBuffer[jsonBufferIndex] = '\0'; // Null-terminate the string
+    printf("temp str:%s\n",temp_str);
+    printf("after null:%s\n",jsonBuffer);
+    printf("after null index:%d\n",jsonBufferIndex);
+
+    // Check for JSON completion - }
+    if (jsonBuffer[0] == '{' && jsonBuffer[jsonBufferIndex - 1] == '}') {
+        isJsonComplete = true;
+        jsonBuffer[jsonBufferIndex] = '\0';
+        // jsonBufferIndex=0;
+    }
+float cur_json=0;
+float freq_json=0;
+         // PARSE & send THE JSON STRING
+         if (isJsonComplete==true) {
+            printf("\n jsoncomplete\n");
+            ParseRcvdData(jsonBuffer,"C", STRING, strlen(jsonBuffer), current);
+            //cur_json = strtof(current, NULL); 
+            ParseRcvdData(jsonBuffer,"F", STRING, strlen(jsonBuffer), frequency);
+           // freq_json = strtof(frequency, NULL);
+            
+            printf("\nPARSED_current %s\n\r",current);
+            printf("\nPARSED_freq %s\n\r",frequency);
+
+            //send json to stm.
+            printf("\nfinal string:%s\n",jsonBuffer);               
+            uart_write_task((const char*)jsonBuffer, strlen((char *)jsonBuffer),0); //mit test
+            write_to_display(current, frequency);
+
+            isJsonComplete = false;          
+            jsonBufferIndex=0;
+            memset(jsonBuffer, 0, MAX_JSON_BUFFER_SIZE);      
+            //bool SendNotifications(char *pcData, uint32_t ulLen) // function for sending data to app.    
+           // char *to_send="21";
+            int att_value1=22;
+            int att_value2=2;
+            //SendNotifications((uint8_t *)to_send, strlen((char *)to_send), puParameter);
+
+            char to_send[] = "21";
+            SendNotifications((uint8_t*)to_send, strlen(to_send));
+
+            //void handle_gatts_write_event(esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param, int att_desc, int att_value)  
+         //   handle_gatts_write_event(GattsIf, puParameter, att_value2, att_value1);
+            
+
+          //  send_indication();
+        }
+       
+ 
+      	    break;
+        case ESP_GATTS_EXEC_WRITE_EVT: 
+            // the length of gattc prepare write data must be less than GATTS_DEMO_CHAR_VAL_LEN_MAX. 
+            printf("W: ESP_GATTS_EXEC_WRITE_EVT_MIT\n\r");
+        //    example_exec_write_event_env(&prepare_write_env, puParameter);
+            break;
+        case ESP_GATTS_MTU_EVT:
+            printf("I: ESP_GATTS_MTU_EVT, MTU %d\n\r", puParameter->mtu.mtu);
+            break;
+        case ESP_GATTS_CONF_EVT:
+            //printf("W: ESP_GATTS_CONF_EVT, status = %d, attr_handle %d", puParameter->conf.status, puParameter->conf.handle);
+            break;
+        case ESP_GATTS_START_EVT:
+            printf("W: SERVICE_START_EVT, status %d, service_handle %d\n\r", puParameter->start.status, puParameter->start.service_handle);
+            break;
+        case ESP_GATTS_CONNECT_EVT:   //connect handler ..
+#ifdef SYSTEM_TIMER
+ 
+            // SetSleepTimer(0);                                              
+#endif
+            g_conn_id = puParameter->connect.conn_id;
+            g_gatts_if = GattsIf; // connection's gatts_if (use this for send_indicate)
+            g_connected = true;
+            printf("CONNECT_EVT conn_id=%d\n", g_conn_id);
+
+            printf("W: ESP_GATTS_CONNECT_EVT_mit, conn_id = %d\n\r", puParameter->connect.conn_id);
+            BleSetMtu();
+            esp_ble_conn_update_params_t conn_params = {0};
+            memcpy(conn_params.bda, puParameter->connect.remote_bda, sizeof(esp_bd_addr_t));  
+            nConnection = puParameter->connect.conn_id;
+            memcpy(&GattsHandle, &GattsIf, sizeof(esp_gatt_if_t));
+        
+                    //copy the remote device address to the connection parameters..
+            /* For the iOS system, please refer to Apple official documents about the BLE connection parameters restrictions. */
+            conn_params.latency = 0;
+            conn_params.max_int = 0x20;    // max_int = 0x20*1.25ms = 40ms
+            conn_params.min_int = 0x10;    // min_int = 0x10*1.25ms = 20ms
+            conn_params.timeout = 400;    // timeout = 400*10ms = 4000ms
+            //start sent the update connection parameters to the peer device.
+            esp_ble_gap_update_conn_params(&conn_params);
+            SetLullabearEvent(LB_EVENT_BLE_CONNECTED);
+            
+            break;
+        case ESP_GATTS_DISCONNECT_EVT: 
+#ifdef SYSTEM_TIMER
+
+            // SetSleepTimer(0);      
+#endif 
+            g_connected = false;
+            g_notify_enabled = false;
+            g_conn_id = 0;
+
+            ResetLullabearEvent(LB_EVENT_BLE_CONNECTED);
+            printf("W: ESP_GATTS_DISCONNECT_EVT, reason = 0x%x\n\r", puParameter->disconnect.reason);
+            esp_ble_gap_start_advertising(&adv_params);
+            printf("\n _____________Disconnected from Device_mit__ _________\n\r");
+            break;
+        case ESP_GATTS_CREAT_ATTR_TAB_EVT:{
+            if (puParameter->add_attr_tab.status != ESP_GATT_OK){
+                printf("W: create attribute table failed, error code=0x%x\n\r", puParameter->add_attr_tab.status);
+            }
+            else if (puParameter->add_attr_tab.num_handle != HRS_IDX_NB){
+                printf("W: create attribute table abnormally, num_handle (%d) \
+                        doesn't equal to HRS_IDX_NB(%d)\n\r", puParameter->add_attr_tab.num_handle, HRS_IDX_NB);
+            }
+            else {
+                 //g_char_handle = puParameter->add_attr_tab.handles[IDX_CHAR_VAL_A]; //CHATGPT
+                g_char_handle = puParameter->add_char.attr_handle;
+                //g_cccd_handle = puParameter->add_attr_tab.handles[IDX_CHAR_CFG_A];
+                g_cccd_handle = puParameter->add_char_descr.attr_handle;
+                
+
+                //g_cccd_handle = puParameter->add_char.
+                 printf("\nATTR_TAB_EVT: char_handle = %d, g_cccd_handle=%d", g_char_handle,g_cccd_handle);
+                printf("W: create attribute table successfully, the number handle = %d\n\r",puParameter->add_attr_tab.num_handle);
+                memcpy(LullaBear_data_handle_table, puParameter->add_attr_tab.handles, sizeof(LullaBear_data_handle_table));
+               // break;
+                printf("\nAFTER BREAK\n");
+                   
+                //esp_ble_gatts_start_service(LullaBear_data_handle_table[IDX_SVC]);
+                esp_ble_gatts_start_service(puParameter->add_attr_tab.handles[IDX_SVC]);
+            }
+            break;
+        }
+        case ESP_GATTS_STOP_EVT:
+        case ESP_GATTS_OPEN_EVT:
+        case ESP_GATTS_CANCEL_OPEN_EVT:
+        case ESP_GATTS_CLOSE_EVT:
+        case ESP_GATTS_LISTEN_EVT:
+        case ESP_GATTS_CONGEST_EVT:
+        case ESP_GATTS_UNREG_EVT:
+        case ESP_GATTS_DELETE_EVT:
+
+        default:
+            break;
+	}
+}
+
+void write_to_display(char *current_disp, char *frequency_disp) {
+const char name[]="NAME:AA";
+const char *name1="NAME:BB";
+const char curr[]="CUR:3";
+const char freq[]="FREQ:20";
+char buffer[20];
+char *jsonBuffer1 = "\nNAME:Mitesh\n";
+//char *jsonBuffer2 = "CUR:5\n";
+char *jsonBuffer2 = malloc(20);
+//char *jsonBuffer3 = "FREQ:5 hz\n"; //WORKING
+char *jsonBuffer3 = malloc(20);
+
+sprintf(jsonBuffer2, "CUR:%s mA\n", current_disp);
+sprintf(jsonBuffer3, "FREQ:%s Hz\n", frequency_disp);
+
+ uart_write_task((const char*)jsonBuffer1, strlen((char *)jsonBuffer1),1); //mit test
+uart_write_task((const char*)jsonBuffer2, strlen((char *)jsonBuffer2),1); //mit test
+uart_write_task((const char*)jsonBuffer3, strlen((char *)jsonBuffer3),1); //mit test
+
+free(jsonBuffer2);
+free(jsonBuffer3);
+// uart_write_task(name, strlen(name),1);    
+//uart_write_task(name1, strlen(name1),1);
+//uart_write_task((const char*)curr, strlen(curr),1);
+//uart_write_task(curr, strlen(curr),1);
+//uart_write_task((const char*)freq, strlen(freq),1);
+}
+/**
+ * @brief   : Initialise BLE
+ * @param   : None
+ * @return  : true for success
+ */
+bool InitBle()
+{
+    bool bRetVal = false;
+      jsonBuffer = (char *)malloc(MAX_JSON_BUFFER_SIZE);
+     
+     if (jsonBuffer == NULL) {
+    printf("Failed to allocate memory for jsonBuffer");
+   // return;
+}
+printf("\nMEMSET\n");
+    memset(jsonBuffer, 0, MAX_JSON_BUFFER_SIZE);
+
+	do
+	{
+        if (CreateCommandQ())
+        {
+            printf("Created Circuilar Buffer\n\r");
+        }
+
+		if (esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT) != ESP_OK)
+		{
+			break;
+		}
+
+		if (EnableAndConfigureBle())
+		{
+			printf("Error: Ble init failed \r\n");
+			break;
+		}
+
+		if (!BleRegisterGapCallback(BleGapCallback))
+		{
+			printf("Error: Gap callback register failed \r\n");
+			break;
+		}
+
+		if (!BleRegisterGattCallback(BleGattCallback))
+		{
+			printf("Error: Gatt callback register failed \r\n");
+			break;
+		}
+
+		if (!BleGattAppRegister(PROFILE_APP_ID))
+		{
+			printf("Error: Gatt App register failed \r\n");
+			break;
+		}
+
+		bRetVal = true;
+	} while (0);
+
+	return bRetVal;
+}
+
+/**
+ * @brief       :   Getting device ID
+ * @param[out]  :   Device ID
+ * @return      :   true for success
+ */
+int aab;
+bool GetDeviceId(char *pcID)
+{
+    char macBuffer[ 24] = { 0};
+    uint8_t *systemMac = { 0};
+    bool bRetVal = true;
+
+    systemMac = esp_bt_dev_get_address();
+    sprintf( macBuffer, "%02x%02x%02x%02x%02x%02x", systemMac[0],systemMac[1],systemMac[2],systemMac[3],systemMac[4],systemMac[5]);
+    strcpy( pcID, macBuffer);
+
+    return bRetVal;
+}
