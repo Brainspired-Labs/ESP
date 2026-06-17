@@ -15,7 +15,6 @@
 #include "nvs_flash.h"
 #include "esp_bt.h"
 
-#include "ble.h"
 #include "BLEServer.h"
 #include "IPC.h"
 #include "Json.h"
@@ -55,24 +54,16 @@ void app_main(void)
 {
     
     Init_UART();
-    nvs_flash_init();
-    //InitBle(); // OLD BLE
-     ble_server_init(); //NEW
-    //init_commstack();
+    //nvs_flash_init();
+    //ble_server_init(); 
     
-  //  char *json_str = "{\"C\": \"5.78\", \"F\": 2, \"V\": \"3\"}"; // testing JSON
+    // from claude
+    ESP_ERROR_CHECK(ble_nvs_init());
+    ESP_ERROR_CHECK(ble_server_init());
+
     OsQueueCreate(1, 256, &xQueue);
 
-   /* if(OsTaskCreate(uart_read_task, "uart_read_task", 4096, NULL, 5, &uart_task_handle)) //size increase from 4096.
-    {
-        printf("UART task created12345\n\r");
-    } 
-    else
-    {
-        printf("UART task not created\n\r");           
-    } */ //commented by mit on 14-9-25
-
-//uint16_t json_len=strlen(json_str);
+   
 
     while(1)
     {
