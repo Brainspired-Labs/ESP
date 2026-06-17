@@ -4,7 +4,7 @@
  * Stack     : Bluedroid (esp_gatts_api.h)
  */
 
-#include <string.h>
+#include "string.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -21,6 +21,7 @@
 #include "pr_uart.h"
 #include "string.h"
 #include "Json.h"
+#include "cJSON.h"
 
 static const char *TAG = "BLE";
 
@@ -366,6 +367,97 @@ static void gatts_event_handler(esp_gatts_cb_event_t event,
     default:
         break;
     }
+}
+
+/* ── Fault flag decode table ──────────────────────────────────────────────── */
+static const struct { uint32_t bit; const char *name; } s_fault_map[] = {
+    { 0x001, "overcurrent"    },
+    { 0x002, "undercurrent"   },
+    { 0x004, "overvoltage"    },
+    { 0x008, "undervoltage"   },
+    { 0x010, "impedance_high" },
+    { 0x020, "impedance_low"  },
+    { 0x040, "driver_error"   },
+};
+
+/* ── Public: parse STM32 heartbeat and forward to app ────────────────────── */
+/*
+ * Packet format (newline-terminated, every 500 ms from STM32 CM4):
+ *   {"hb":<n>,"I":<mA>,"V":<mV>,"T":<deci-°C>,"S":<0-3>,"F":<flags>}
+ *
+ *   hb  rolling counter (STM32 own sequence)
+ *   I   current mA      V  voltage mV
+ *   T   temperature in tenths of °C  (251 = 25.1 °C)
+ *   S   0=IDLE 1=RUNNING 2=FAULT 3=SAFE_STATE
+ *   F   fault bitmask — see s_fault_map above
+ *
+ * Returns true when a valid packet was processed (uart_read_task uses this
+ * to reset its heartbeat timeout watchdog).
+ */
+bool ble_forward_stm_data(const char *line, size_t len)
+{
+    static uint32_t   s_rx_count = 0;
+    static const char *const STATE_NAME[] = {"IDLE","RUNNING","FAULT","SAFE_STATE"};
+
+    cJSON *root = cJSON_Parse(line);
+    if (!root) {
+        ESP_LOGW(TAG, "[STM-RX] JSON parse failed: %.*s", (int)len, line);
+        return false;
+    }
+
+    /* Identify packet by the rolling-counter key */
+    const cJSON *j_hb = cJSON_GetObjectItemCaseSensitive(root, "hb");
+    if (!cJSON_IsNumber(j_hb)) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    const cJSON *j_I = cJSON_GetObjectItemCaseSensitive(root, "I");
+    const cJSON *j_V = cJSON_GetObjectItemCaseSensitive(root, "V");
+    const cJSON *j_T = cJSON_GetObjectItemCaseSensitive(root, "T");
+    const cJSON *j_S = cJSON_GetObjectItemCaseSensitive(root, "S");
+    const cJSON *j_F = cJSON_GetObjectItemCaseSensitive(root, "F");
+
+    uint32_t hb    = (uint32_t)j_hb->valuedouble;
+    int32_t  I_mA  = cJSON_IsNumber(j_I) ? (int32_t)j_I->valuedouble : 0;
+    int32_t  V_mV  = cJSON_IsNumber(j_V) ? (int32_t)j_V->valuedouble : 0;
+    int32_t  T_dc  = cJSON_IsNumber(j_T) ? (int32_t)j_T->valuedouble : 0;
+    uint32_t state = cJSON_IsNumber(j_S) ? (uint32_t)j_S->valuedouble : 0;
+    uint32_t fault = cJSON_IsNumber(j_F) ? (uint32_t)j_F->valuedouble : 0;
+
+    /* Temperature: split into integer and unsigned fractional digit */
+    int32_t T_int  =  T_dc / 10;
+    int32_t T_frac = (T_dc < 0 ? -T_dc : T_dc) % 10;
+
+    const char *state_str = (state <= 3) ? STATE_NAME[state] : "UNKNOWN";
+
+    s_rx_count++;
+    ESP_LOGI(TAG, "[STM-HB stm=%"PRIu32" esp=#%"PRIu32"] "
+                  "state=%-10s  F=0x%03"PRIx32"  "
+                  "I=%"PRId32"mA  V=%"PRId32"mV  T=%"PRId32".%"PRId32"C",
+             hb, s_rx_count, state_str, fault, I_mA, V_mV, T_int, T_frac);
+
+    /* Decode and log individual fault flags when any are set */
+    if (fault != 0U) {
+        char fault_str[96] = {0};
+        for (size_t i = 0; i < sizeof(s_fault_map)/sizeof(s_fault_map[0]); i++) {
+            if (fault & s_fault_map[i].bit) {
+                if (fault_str[0]) strncat(fault_str, "|", sizeof(fault_str) - strlen(fault_str) - 1);
+                strncat(fault_str, s_fault_map[i].name, sizeof(fault_str) - strlen(fault_str) - 1);
+            }
+        }
+        ESP_LOGW(TAG, "[STM-FAULT] 0x%03"PRIx32" → %s", fault, fault_str);
+
+        char err[80];
+        snprintf(err, sizeof(err), "F:0x%03"PRIx32"(%s)", fault, fault_str);
+        send_error(err);
+    }
+
+    /* Forward raw packet to app via TX characteristic */
+    ble_notify(tx_handle_g, (const uint8_t *)line, len);
+
+    cJSON_Delete(root);
+    return true;
 }
 
 /* ── Public: send heartbeat to app ───────────────────────────────────────── */

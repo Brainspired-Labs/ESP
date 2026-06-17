@@ -63,6 +63,8 @@ void app_main(void)
 
     OsQueueCreate(1, 256, &xQueue);
 
+    xTaskCreate(uart_read_task, "uart_rx", 4096, NULL, 4, &uart_task_handle);
+
    
 
     while(1)

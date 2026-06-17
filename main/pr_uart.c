@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "driver/uart.h"
 #include "pr_uart.h"
+#include "BLEServer.h"
 #include "esp_log.h"
 #include "string.h"
 #include "IPC.h"
@@ -65,18 +66,53 @@ void uart_write_task(const char* data, int len,  int port)
         printf("ERROR : UART SEND ");
     }
 }
+/*
+ * Accumulates bytes from STM32 (UART1) into a line buffer.
+ * Dispatches each complete \n-terminated line to ble_forward_stm_data().
+ * Lines longer than LINE_BUF_SIZE-1 are silently discarded.
+ * Logs a warning if no valid heartbeat is received within STM_HB_TIMEOUT_MS.
+ */
+#define LINE_BUF_SIZE       512
+#define STM_HB_TIMEOUT_MS   1500   /* 3× the expected 500 ms period */
+
 void uart_read_task(void *arg) {
-    uint8_t data[BUF_SIZE] = {0};
-    printf("DEBUG : entered task uart main\n\r");
+    static uint8_t chunk[256];
+    static char    line_buf[LINE_BUF_SIZE];
+    int            line_len   = 0;
+    TickType_t     last_hb    = xTaskGetTickCount();
+    bool           ever_rx    = false;   /* suppress timeout until first HB */
+
+    ESP_LOGI(TAG, "uart_read_task started — waiting for STM32 heartbeat");
     while (1) {
-        // Read data from UART
-        int len = uart_read_bytes(UART_NUM_1, data, BUF_SIZE - 1, pdMS_TO_TICKS(1000));
-        if (len > 0) {
-            data[len] = '\0'; // Null-terminate received data
-            ESP_LOGI(TAG, "\nread_data: %s", data);
-            
-            // Echo back the received data
-            //uart_write_bytes(UART_PORT_NUM, (const char *)data, len); /COMMENTED TO PREVENT GARBAGE VALUES
+        int n = uart_read_bytes(UART_NUM_1, chunk, sizeof(chunk), pdMS_TO_TICKS(100));
+
+        for (int i = 0; i < n; i++) {
+            char c = (char)chunk[i];
+            if (c == '\n') {
+                if (line_len > 0) {
+                    line_buf[line_len] = '\0';
+                    if (ble_forward_stm_data(line_buf, (size_t)line_len)) {
+                        last_hb  = xTaskGetTickCount();
+                        ever_rx  = true;
+                    }
+                }
+                line_len = 0;
+            } else if (c != '\r') {
+                if (line_len < LINE_BUF_SIZE - 1) {
+                    line_buf[line_len++] = c;
+                } else {
+                    ESP_LOGW(TAG, "[STM-RX] line overflow — discarding");
+                    line_len = 0;
+                }
+            }
+        }
+
+        /* Heartbeat timeout check */
+        if (ever_rx &&
+            (xTaskGetTickCount() - last_hb) > pdMS_TO_TICKS(STM_HB_TIMEOUT_MS)) {
+            ESP_LOGW(TAG, "[STM-RX] No heartbeat for >%d ms — check STM32 UART",
+                     STM_HB_TIMEOUT_MS);
+            last_hb = xTaskGetTickCount();   /* reset so warning fires once per gap */
         }
     }
 }
