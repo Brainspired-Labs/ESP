@@ -10,12 +10,16 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "driver/uart.h"
 #include "pr_uart.h"
 #include "BLEServer.h"
 #include "esp_log.h"
 #include "string.h"
+#include "inttypes.h"
 #include "IPC.h"
+
+static QueueHandle_t s_uart1_event_q = NULL;
 
 /* -------------------------------------------------Private define ------------------------------------------------------------*/
 // send data to STM
@@ -67,52 +71,110 @@ void uart_write_task(const char* data, int len,  int port)
     }
 }
 /*
- * Accumulates bytes from STM32 (UART1) into a line buffer.
- * Dispatches each complete \n-terminated line to ble_forward_stm_data().
- * Lines longer than LINE_BUF_SIZE-1 are silently discarded.
- * Logs a warning if no valid heartbeat is received within STM_HB_TIMEOUT_MS.
+ * Event-driven UART receive for STM32 heartbeat packets.
+ *
+ * The ESP-IDF UART driver raises events (UART_DATA, UART_FRAME_ERR, etc.)
+ * via interrupt into s_uart1_event_q.  This task blocks on that queue so it
+ * wakes up the instant bytes arrive — no polling, no fixed timeout burning CPU.
+ *
+ * Diagnostic events:
+ *   UART_FRAME_ERR  → baud-rate mismatch (ESP expects 115200)
+ *   UART_FIFO_OVF   → bytes arriving faster than we can read
+ *   UART_BUFFER_FULL→ ring buffer exhausted; increase BUF_SIZE
  */
-#define LINE_BUF_SIZE       512
-#define STM_HB_TIMEOUT_MS   1500   /* 3× the expected 500 ms period */
+#define LINE_BUF_SIZE     512
+#define STM_HB_TIMEOUT_MS 1500   /* 3× the expected 500 ms period */
 
 void uart_read_task(void *arg) {
+    uart_event_t   event;
     static uint8_t chunk[256];
     static char    line_buf[LINE_BUF_SIZE];
-    int            line_len   = 0;
-    TickType_t     last_hb    = xTaskGetTickCount();
-    bool           ever_rx    = false;   /* suppress timeout until first HB */
+    int            line_len  = 0;
+    TickType_t     last_hb   = xTaskGetTickCount();
+    bool           ever_rx   = false;
+    uint32_t       raw_bytes = 0;
 
-    ESP_LOGI(TAG, "uart_read_task started — waiting for STM32 heartbeat");
+    ESP_LOGI(TAG, "uart_read_task started — blocked on UART event queue");
+
     while (1) {
-        int n = uart_read_bytes(UART_NUM_1, chunk, sizeof(chunk), pdMS_TO_TICKS(100));
+        /* Block until a UART event arrives or the HB watchdog timeout expires */
+        if (xQueueReceive(s_uart1_event_q, &event, pdMS_TO_TICKS(STM_HB_TIMEOUT_MS))) {
 
-        for (int i = 0; i < n; i++) {
-            char c = (char)chunk[i];
-            if (c == '\n') {
-                if (line_len > 0) {
-                    line_buf[line_len] = '\0';
-                    if (ble_forward_stm_data(line_buf, (size_t)line_len)) {
-                        last_hb  = xTaskGetTickCount();
-                        ever_rx  = true;
+            switch (event.type) {
+
+            case UART_DATA: {
+                int n = uart_read_bytes(UART_NUM_1, chunk,
+                                        event.size, portMAX_DELAY);
+                if (n <= 0) break;
+
+                raw_bytes += (uint32_t)n;
+                if (!ever_rx) {
+                    ESP_LOGI(TAG, "[STM-RX] First bytes received — UART link is alive");
+                    ever_rx = true;
+                }
+
+                for (int i = 0; i < n; i++) {
+                    char c = (char)chunk[i];
+                    if (c == '\n') {
+                        if (line_len > 0) {
+                            line_buf[line_len] = '\0';
+                            if (ble_forward_stm_data(line_buf, (size_t)line_len)) {
+                                last_hb   = xTaskGetTickCount();
+                                raw_bytes = 0;
+                            } else {
+                                ESP_LOGW(TAG, "[STM-RX] unparseable (%d bytes): %.*s",
+                                         line_len, line_len, line_buf);
+                            }
+                        }
+                        line_len = 0;
+                    } else if (c != '\r') {
+                        if (line_len < LINE_BUF_SIZE - 1) {
+                            line_buf[line_len++] = c;
+                        } else {
+                            ESP_LOGW(TAG, "[STM-RX] line overflow — discarding");
+                            line_len = 0;
+                        }
                     }
                 }
+                break;
+            }
+
+            case UART_FRAME_ERR:
+                ESP_LOGW(TAG, "[STM-RX] Frame error — baud rate mismatch? "
+                              "ESP expects 115200, check STM32 USART6");
+                break;
+
+            case UART_FIFO_OVF:
+                ESP_LOGW(TAG, "[STM-RX] FIFO overflow — flushing");
+                uart_flush_input(UART_NUM_1);
+                xQueueReset(s_uart1_event_q);
                 line_len = 0;
-            } else if (c != '\r') {
-                if (line_len < LINE_BUF_SIZE - 1) {
-                    line_buf[line_len++] = c;
-                } else {
-                    ESP_LOGW(TAG, "[STM-RX] line overflow — discarding");
-                    line_len = 0;
-                }
+                break;
+
+            case UART_BUFFER_FULL:
+                ESP_LOGW(TAG, "[STM-RX] Ring buffer full — flushing (increase BUF_SIZE)");
+                uart_flush_input(UART_NUM_1);
+                xQueueReset(s_uart1_event_q);
+                line_len = 0;
+                break;
+
+            default:
+                break;
             }
         }
 
-        /* Heartbeat timeout check */
+        /* Runs either after an event OR after the queue timeout —
+         * either way, check whether HBs have gone silent */
         if (ever_rx &&
             (xTaskGetTickCount() - last_hb) > pdMS_TO_TICKS(STM_HB_TIMEOUT_MS)) {
-            ESP_LOGW(TAG, "[STM-RX] No heartbeat for >%d ms — check STM32 UART",
-                     STM_HB_TIMEOUT_MS);
-            last_hb = xTaskGetTickCount();   /* reset so warning fires once per gap */
+            if (raw_bytes == 0) {
+                ESP_LOGW(TAG, "[STM-RX] No UART traffic for >%d ms — "
+                              "check wiring / STM32 running",  STM_HB_TIMEOUT_MS);
+            } else {
+                ESP_LOGW(TAG, "[STM-RX] UART active (%"PRIu32" bytes) "
+                              "but no valid HB — check JSON format", raw_bytes);
+            }
+            last_hb = xTaskGetTickCount();
         }
     }
 }
@@ -145,7 +207,8 @@ void Init_UART(void)
     uart_param_config(UART_PORT_NUM, &uart_config);
     uart_set_pin(UART_PORT_NUM, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);*/ //PREV
 
-    uart_driver_install(UART_NUM_1, BUF_SIZE * 2, 0, 0, NULL, 0);
+    /* 20-event queue so interrupt-driven events don't get dropped */
+    uart_driver_install(UART_NUM_1, BUF_SIZE * 2, 0, 20, &s_uart1_event_q, 0);
     uart_param_config(UART_NUM_1, &uart_config);
     uart_set_pin(UART_NUM_1, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     
